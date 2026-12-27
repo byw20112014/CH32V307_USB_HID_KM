@@ -2,13 +2,13 @@
  * File Name          : main.c
  * Description        : CH32V307 USBFS composite keyboard + mouse demo.
  *
- * Hardware : CH32V307-R1-1v0 + WCH-Link + four keys on PB12~PB15
+ * Hardware : CH32V307-R1-1v0 + WCH-Link + four keys on PA0~PA3
  * USB port : USBFS Type-C port (PA11/PA12), not the WCH-Link USB port
  *
- * KEY1  PB12 -> GND : type "Hello CH32V307 HID!" + Enter
- * KEY2  PB13 -> GND : move the mouse in a 100 px square
- * KEY3  PB14 -> GND : mouse left click
- * KEY4  PB15 -> GND : mouse right click
+ * KEY1  PA0 -> GND : type "Hello CH32V307 HID!" + Enter
+ * KEY2  PA1 -> GND : move the mouse right 30 px, then send a zero report
+ * KEY3  PA2 -> GND : mouse left click
+ * KEY4  PA3 -> GND : mouse right click
  *******************************************************************************/
 
 #include "ch32v30x_usbfs_device.h"
@@ -23,13 +23,11 @@
  */
 int main( void )
 {
-    uint8_t events;
-
     SystemCoreClockUpdate( );
     NVIC_PriorityGroupConfig( NVIC_PriorityGroup_2 );
     Delay_Init( );
 
-    /* KEY1~KEY4: PB12~PB15 input pull-up, active low */
+    /* PA0~PA3 pull-up input + TIM2 10 ms time base (ISR only sets flags) */
     KM_App_Init( );
 
     /* USBFS device clock and controller init (PA11/PA12) */
@@ -38,28 +36,8 @@ int main( void )
 
     while( 1 )
     {
-        if( USBFS_DevEnumStatus )
-        {
-            events = KM_KeyScan( );
-
-            if( events & KEY1_EVENT )
-            {
-                USBD_KB_SendString( KEY1_DEMO_TEXT );
-            }
-            if( events & KEY2_EVENT )
-            {
-                USBD_MS_DemoMove( );
-            }
-            if( events & KEY3_EVENT )
-            {
-                USBD_MS_Click( MOUSE_BTN_LEFT );
-            }
-            if( events & KEY4_EVENT )
-            {
-                USBD_MS_Click( MOUSE_BTN_RIGHT );
-            }
-        }
-
+        /* non-blocking keyboard / mouse state machines, about 1 ms per loop */
+        KM_App_Task( );
         Delay_Ms( 1 );
     }
 }

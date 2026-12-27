@@ -1,33 +1,33 @@
 CH32V307_USB_HID build log
-Build time : 2026-12-27 15:17:45 +08:00
+Build time : 2026-12-27 15:26:32 +08:00
 Toolchain  : riscv-none-embed-gcc.exe (xPack GNU RISC-V Embedded GCC, 32-bit) 8.2.0
 Make       : GNU Make 4.2.1
 Project    : C:\Users\byw2011\mounriver-studio-projects\CH32V307_USB_HID
 Command    : make clean && make -j4 all
-
-rm -rf  ./User/*.o  ./Startup/*.o  ./Peripheral/src/*.o  ./Debug/*.o  ./Core/*.o   CH32V307_USB_HID.hex  CH32V307_USB_HID.lst  CH32V307_USB_HID.siz  CH32V307_USB_HID.elf
-rm -rf  ./User/*.234r.expand  ./Startup/*.234r.expand  ./Peripheral/src/*.234r.expand  ./Debug/*.234r.expand  ./Core/*.234r.expand  callgraph.dot 
-rm -rf  ./User/*.d  ./Startup/*.d  ./Peripheral/src/*.d  ./Debug/*.d  ./Core/*.d 
-rm -rf .compile_c_flags .compile_cpp_flags .compile_asm_flags .ld_flags .sources_list
-C:/MounRiver/MounRiver_Studio3/resources/app/resources/win32/others/Build_Tools/Make/bin/make --no-print-directory main-build 
-riscv-none-embed-size --format=berkeley "CH32V307_USB_HID.elf"
-   text	   data	    bss	    dec	    hex	filename
-   5736	     24	   2292	   8052	   1f74	CH32V307_USB_HID.elf
+Result     : 0 warning, 0 error
 
 --- size ---
-   text	   data	    bss	    dec	    hex	filename
-   5736	     24	   2292	   8052	   1f74	CH32V307_USB_HID.elf
+   text    data     bss     dec     hex filename
+   6352      32    2308    8692    21f4 CH32V307_USB_HID.elf
 
 --- key symbols (nm) ---
-0000155c T KeyRepDesc
-00000d26 T KM_App_Init
-00000d58 T KM_KeyScan
-0000159c T MouseRepDesc
-00001630 T MyProdInfo
-00000dda T USBD_KB_SendKey
-00000e3e T USBD_KB_SendString
-0000115e T USBD_MS_Click
-000010e8 T USBD_MS_DemoMove
-000010b0 T USBD_MS_Send
-000002c2 T USBFS_Device_Init
-00000442 T USBFS_IRQHandler
+00000232 T TIM2_IRQHandler
+0000046e T USBFS_IRQHandler
+00000d90 T KM_KeyPoll_10ms
+00000e0a T KM_App_Init
+00000e8a T KM_App_Reset
+00000ea4 T KM_App_Task
+00001798 T KeyRepDesc
+000017d8 T MouseRepDesc
+0000180c T MyCfgDescr
+20000014 D KM_EP1_Idle
+20000015 D KM_EP2_Idle
+20000041 B KM_KeyEvents
+
+--- descriptor self-check (parsed from usbd_desc.c / ELF) ---
+MyCfgDescr             : 59 bytes, wTotalLength = 59, bNumInterfaces = 2
+Interface 0 (Keyboard) : HID, EP 0x81 IN, wMaxPacketSize = 8,  bInterval = 10 ms
+Interface 1 (Mouse)    : HID, EP 0x82 IN, wMaxPacketSize = 8,  bInterval = 1 ms
+KeyRepDesc             : 62 bytes (0x3E), input report 8 bytes, output report 1 byte (LEDs)
+MouseRepDesc           : 52 bytes (0x34), input report 4 bytes
+Report ID items        : none (no 0x85 item in either report descriptor)

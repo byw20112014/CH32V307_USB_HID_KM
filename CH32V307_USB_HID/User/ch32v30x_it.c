@@ -10,9 +10,11 @@
 * microcontroller manufactured by Nanjing Qinheng Microelectronics.
 *******************************************************************************/
 #include "ch32v30x_it.h"
+#include "usbd_composite_km.h"
 
 void NMI_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
 void HardFault_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void TIM2_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
 
 /*********************************************************************
  * @fn      NMI_Handler
@@ -40,6 +42,24 @@ void HardFault_Handler(void)
   NVIC_SystemReset();
   while (1)
   {
+  }
+}
+
+/*********************************************************************
+ * @fn      TIM2_IRQHandler
+ *
+ * @brief   TIM2 update interrupt, fires every 10 ms. It only samples and
+ *          debounces PA0~PA3 and sets event flags; all USB sending is done
+ *          in the main loop (KM_App_Task).
+ *
+ * @return  none
+ */
+void TIM2_IRQHandler(void)
+{
+  if( TIM_GetITStatus( TIM2, TIM_IT_Update ) != RESET )
+  {
+    TIM_ClearITPendingBit( TIM2, TIM_IT_Update );
+    KM_KeyPoll_10ms( );
   }
 }
 

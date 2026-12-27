@@ -110,6 +110,10 @@ void USBFS_Device_Endp_Init( void )
     {
         USBFS_Endp_Busy[ i ] = 0;
     }    
+
+    /* Application idle flags: both IN endpoints are free after init / bus reset */
+    KM_EP1_Idle = 1;
+    KM_EP2_Idle = 1;
 }
 
 /*********************************************************************
@@ -332,6 +336,7 @@ void USBFS_IRQHandler( void )
                         USBFSD->UEP1_TX_CTRL = ( USBFSD->UEP1_TX_CTRL & ~USBFS_UEP_T_RES_MASK ) | USBFS_UEP_T_RES_NAK;
                         USBFSD->UEP1_TX_CTRL ^= USBFS_UEP_T_TOG;
                         USBFS_Endp_Busy[ DEF_UEP1 ] = 0;
+                        KM_EP1_Idle = 1;                /* keyboard report taken by host */
                         break;
 
                     /* end-point 2 data in interrupt */
@@ -339,6 +344,7 @@ void USBFS_IRQHandler( void )
                         USBFSD->UEP2_TX_CTRL = ( USBFSD->UEP2_TX_CTRL & ~USBFS_UEP_T_RES_MASK ) | USBFS_UEP_T_RES_NAK;
                         USBFSD->UEP2_TX_CTRL ^= USBFS_UEP_T_TOG;
                         USBFS_Endp_Busy[ DEF_UEP2 ] = 0;
+                        KM_EP2_Idle = 1;                /* mouse report taken by host */
                         break;
 
                     default :

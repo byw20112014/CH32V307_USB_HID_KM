@@ -2,14 +2,26 @@
  * File Name          : usbd_km_app.c
  * Description        : CH32V307 USBFS composite keyboard + mouse application.
  *
- *   KEY1  PB12 : type "Hello CH32V307 HID!" and press Enter
- *   KEY2  PB13 : move the mouse right/down/left/up in a 100 px square
- *   KEY3  PB14 : mouse left click
- *   KEY4  PB15 : mouse right click
+ *   KEY1  PA0 -> GND : type "Hello CH32V307 HID!" and press Enter
+ *   KEY2  PA1 -> GND : mouse moves right 30 px, then a zero report is sent
+ *   KEY3  PA2 -> GND : mouse left click
+ *   KEY4  PA3 -> GND : mouse right click
  *
- * The USB device stack (ch32v30x_usbfs_device.c / usbd_desc.c) is the official
- * WCH CH32V307 USBFS CompositeKM example. Endpoint 1 IN carries the 8-byte
- * boot keyboard report, endpoint 2 IN carries the 4-byte mouse report.
+ * Task split:
+ *   - TIM2 10 ms interrupt : sample PA0~PA3, debounce (2 samples = 20 ms),
+ *                            set event bits in KM_KeyEvents. No USB code here.
+ *   - main loop (1 ms)     : KM_App_Task() consumes events and runs a small
+ *                            non-blocking state machine for EP1 (keyboard)
+ *                            and EP2 (mouse). Each endpoint has its own idle
+ *                            flag, set by USBFS_IRQHandler when the host has
+ *                            taken the IN packet; a report is only loaded when
+ *                            the endpoint is idle, otherwise the event is dropped.
+ *
+ * Endpoint 1 IN carries the 8-byte boot keyboard report:
+ *   [modifier][reserved][key0][key1][key2][key3][key4][key5]
+ * Endpoint 2 IN carries the 4-byte mouse report:
+ *   [buttons][X][Y][wheel]  (X/Y relative, -127 ~ 127)
+ * No Report ID is used because keyboard and mouse live on separate interfaces.
  *******************************************************************************/
 
 /*******************************************************************************/
@@ -18,13 +30,53 @@
 #include "usbd_composite_km.h"
 
 /*******************************************************************************/
+/* Macro Definition */
+#define KM_TX_TIMEOUT_MS         200                /* give up waiting for idle */
+#define MS_CLICK_HOLD_MS         60                 /* button pressed time */
+
+/*******************************************************************************/
 /* Variable Definition */
 volatile uint8_t  KB_LED_Last_Status = 0x00;
 volatile uint8_t  KB_LED_Cur_Status  = 0x00;
 
-/* Debounce state for KEY1~KEY4 (bit0=PB12 ... bit3=PB15, 1 = pressed) */
+/* Endpoint idle flags, set to 1 by the USBFS IN-complete interrupt. */
+volatile uint8_t  KM_EP1_Idle = 0x01;
+volatile uint8_t  KM_EP2_Idle = 0x01;
+
+/* Key event bits produced by the TIM2 10 ms interrupt. */
+volatile uint8_t  KM_KeyEvents = 0x00;
+
+/* Debounce state, owned by the TIM2 interrupt. bit = 1 means pressed. */
 static uint8_t  Key_Stable = 0x00;
 static uint8_t  Key_Count[ 4 ] = { 0 };
+
+/* Keyboard string state machine */
+typedef enum
+{
+    KB_IDLE = 0,
+    KB_SEND_PRESS,                                  /* load key-down report      */
+    KB_WAIT_PRESS_DONE,                             /* wait host takes key-down  */
+    KB_SEND_RELEASE                                 /* load all-zero report      */
+} KB_State_t;
+
+static KB_State_t  kb_state = KB_IDLE;
+static uint8_t     kb_index = 0;
+static uint16_t    kb_timer = 0;
+
+/* Mouse state machine */
+typedef enum
+{
+    MS_IDLE = 0,
+    MS_MOVE_RIGHT,                                  /* load X = +30 report       */
+    MS_MOVE_STOP,                                   /* load all-zero report      */
+    MS_CLICK_PRESS,                                 /* load button-down report   */
+    MS_CLICK_HOLD,                                  /* keep button down 60 ms    */
+    MS_CLICK_RELEASE                                /* load button-up report     */
+} MS_State_t;
+
+static MS_State_t  ms_state = MS_IDLE;
+static uint8_t     ms_button = 0x00;
+static uint16_t    ms_timer = 0;
 
 /*********************************************************************
  * @fn      AsciiToHid
@@ -71,7 +123,6 @@ static uint8_t AsciiToHid( char c, uint8_t *modifier, uint8_t *keycode )
         case '\r': *keycode = 0x28; return 1;               /* Enter */
         case '\t': *keycode = 0x2B; return 1;
         case '\b': *keycode = 0x2A; return 1;
-
         case '-':  *keycode = 0x2D; return 1;
         case '=':  *keycode = 0x2E; return 1;
         case '[':  *keycode = 0x2F; return 1;
@@ -112,53 +163,227 @@ static uint8_t AsciiToHid( char c, uint8_t *modifier, uint8_t *keycode )
 }
 
 /*********************************************************************
- * @fn      KM_App_Init
+ * @fn      KB_SendReport
  *
- * @brief   Initialize PB12~PB15 as input pull-up for KEY1~KEY4.
+ * @brief   Load one 8-byte keyboard report into EP1 IN if the endpoint is
+ *          idle. Returns immediately when the previous report has not been
+ *          taken by the host yet (no blocking delay).
  *
- * @return  none
+ * @return  1 = loaded, 0 = endpoint busy / refused.
  */
-void KM_App_Init( void )
+static uint8_t KB_SendReport( uint8_t *report )
 {
-    GPIO_InitTypeDef GPIO_InitStructure = { 0 };
+    if( KM_EP1_Idle == 0 )
+    {
+        return 0;
+    }
 
-    RCC_APB2PeriphClockCmd( RCC_APB2Periph_GPIOB, ENABLE );
-
-    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_12 | GPIO_Pin_13 | GPIO_Pin_14 | GPIO_Pin_15;
-    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPU;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init( GPIOB, &GPIO_InitStructure );
+    KM_EP1_Idle = 0;
+    if( USBFS_Endp_DataUp( DEF_UEP1, report, 8, DEF_UEP_CPY_LOAD ) != READY )
+    {
+        KM_EP1_Idle = 1;                            /* keep retrying later */
+        return 0;
+    }
+    return 1;
 }
 
 /*********************************************************************
- * @fn      KM_KeyScan
+ * @fn      MS_SendReport
  *
- * @brief   Scan KEY1~KEY4, call once per millisecond. A key event is
- *          generated once when a key has been stably pressed for 20 ms.
+ * @brief   Load one 4-byte mouse report into EP2 IN if the endpoint is idle.
  *
- * @return  bit mask of KEY1_EVENT~KEY4_EVENT
+ * @param   buttons - bit0 left, bit1 right
+ *          x, y    - relative movement, -127 ~ 127
+ *          wheel   - wheel delta
+ *
+ * @return  1 = loaded, 0 = endpoint busy / refused.
  */
-uint8_t KM_KeyScan( void )
+static uint8_t MS_SendReport( uint8_t buttons, int8_t x, int8_t y, int8_t wheel )
 {
-    uint8_t events = 0x00;
-    uint8_t raw_pressed, bit, i;
-    uint16_t idr = GPIO_ReadInputData( GPIOB );
+    uint8_t report[ 4 ];
 
-    /* PB12~PB15, pressed = low level */
-    raw_pressed = (uint8_t)( ( ~( idr >> 12 ) ) & 0x0F );
+    if( KM_EP2_Idle == 0 )
+    {
+        return 0;
+    }
+
+    report[ 0 ] = buttons;
+    report[ 1 ] = (uint8_t)x;
+    report[ 2 ] = (uint8_t)y;
+    report[ 3 ] = (uint8_t)wheel;
+
+    KM_EP2_Idle = 0;
+    if( USBFS_Endp_DataUp( DEF_UEP2, report, 4, DEF_UEP_CPY_LOAD ) != READY )
+    {
+        KM_EP2_Idle = 1;
+        return 0;
+    }
+    return 1;
+}
+
+/*********************************************************************
+ * @fn      KB_Task
+ *
+ * @brief   Keyboard string state machine, called once per millisecond:
+ *          SEND_PRESS -> WAIT_PRESS_DONE -> SEND_RELEASE -> (next char)
+ *          Never blocks: waits for KM_EP1_Idle, with a timeout protection.
+ */
+static void KB_Task( void )
+{
+    uint8_t modifier, keycode;
+    uint8_t report[ 8 ];
+
+    switch( kb_state )
+    {
+        case KB_SEND_PRESS:
+            AsciiToHid( KEY1_DEMO_TEXT[ kb_index ], &modifier, &keycode );
+            memset( report, 0x00, sizeof( report ) );
+            report[ 0 ] = modifier;
+            report[ 2 ] = keycode;
+            if( KB_SendReport( report ) )
+            {
+                kb_timer = 0;
+                kb_state = KB_WAIT_PRESS_DONE;
+            }
+            else if( ++kb_timer >= KM_TX_TIMEOUT_MS )
+            {
+                kb_state = KB_IDLE;                 /* host not polling, give up */
+            }
+            break;
+
+        case KB_WAIT_PRESS_DONE:
+            if( KM_EP1_Idle )
+            {
+                kb_timer = 0;
+                kb_state = KB_SEND_RELEASE;
+            }
+            else if( ++kb_timer >= KM_TX_TIMEOUT_MS )
+            {
+                kb_state = KB_IDLE;
+            }
+            break;
+
+        case KB_SEND_RELEASE:
+            memset( report, 0x00, sizeof( report ) );
+            if( KB_SendReport( report ) )
+            {
+                kb_timer = 0;
+                kb_index++;
+                if( KEY1_DEMO_TEXT[ kb_index ] == '\0' )
+                {
+                    kb_state = KB_IDLE;             /* string finished */
+                }
+                else
+                {
+                    kb_state = KB_SEND_PRESS;       /* waits for EP1 idle first */
+                }
+            }
+            else if( ++kb_timer >= KM_TX_TIMEOUT_MS )
+            {
+                kb_state = KB_IDLE;
+            }
+            break;
+
+        case KB_IDLE:
+        default:
+            break;
+    }
+}
+
+/*********************************************************************
+ * @fn      MS_Task
+ *
+ * @brief   Mouse state machine, called once per millisecond. Never blocks.
+ */
+static void MS_Task( void )
+{
+    switch( ms_state )
+    {
+        case MS_MOVE_RIGHT:
+            if( MS_SendReport( 0x00, MOUSE_MOVE_STEP, 0, 0 ) )
+            {
+                ms_timer = 0;
+                ms_state = MS_MOVE_STOP;
+            }
+            else if( ++ms_timer >= KM_TX_TIMEOUT_MS )
+            {
+                ms_state = MS_IDLE;
+            }
+            break;
+
+        case MS_MOVE_STOP:
+            if( MS_SendReport( 0x00, 0, 0, 0 ) )
+            {
+                ms_state = MS_IDLE;
+            }
+            else if( ++ms_timer >= KM_TX_TIMEOUT_MS )
+            {
+                ms_state = MS_IDLE;
+            }
+            break;
+
+        case MS_CLICK_PRESS:
+            if( MS_SendReport( ms_button, 0, 0, 0 ) )
+            {
+                ms_timer = 0;
+                ms_state = MS_CLICK_HOLD;
+            }
+            else if( ++ms_timer >= KM_TX_TIMEOUT_MS )
+            {
+                ms_state = MS_IDLE;
+            }
+            break;
+
+        case MS_CLICK_HOLD:
+            if( ++ms_timer >= MS_CLICK_HOLD_MS )
+            {
+                ms_state = MS_CLICK_RELEASE;
+            }
+            break;
+
+        case MS_CLICK_RELEASE:
+            if( MS_SendReport( 0x00, 0, 0, 0 ) )
+            {
+                ms_state = MS_IDLE;
+            }
+            else if( ++ms_timer >= KM_TX_TIMEOUT_MS )
+            {
+                ms_state = MS_IDLE;
+            }
+            break;
+
+        case MS_IDLE:
+        default:
+            break;
+    }
+}
+
+/*********************************************************************
+ * @fn      KM_KeyPoll_10ms
+ *
+ * @brief   Called from TIM2_IRQHandler every 10 ms. Samples PA0~PA3
+ *          (pull-up input, pressed = low), debounces with 2 consecutive
+ *          samples (20 ms), and sets a one-shot event bit on press edge.
+ *          No USB call is made here.
+ */
+void KM_KeyPoll_10ms( void )
+{
+    uint8_t raw_pressed, bit, i;
+
+    raw_pressed = (uint8_t)( ( ~GPIOA->INDR ) & 0x0F );     /* PA0~PA3, active low */
 
     for( i = 0; i < 4; i++ )
     {
         bit = (uint8_t)( 1 << i );
         if( ( raw_pressed & bit ) != ( Key_Stable & bit ) )
         {
-            if( ++Key_Count[ i ] >= KEY_DEBOUNCE_MS )
+            if( ++Key_Count[ i ] >= KEY_DEBOUNCE_SAMPLES )
             {
                 Key_Count[ i ] = 0;
                 Key_Stable ^= bit;
                 if( Key_Stable & bit )
                 {
-                    events |= bit;                          /* pressed edge */
+                    KM_KeyEvents |= bit;            /* released -> pressed only */
                 }
             }
         }
@@ -167,178 +392,106 @@ uint8_t KM_KeyScan( void )
             Key_Count[ i ] = 0;
         }
     }
-
-    return events;
 }
 
 /*********************************************************************
- * @fn      USBD_KB_SendKey
+ * @fn      KM_App_Init
  *
- * @brief   Send one key press report on EP1, then a release report.
- *
- * @param   modifier - modifier byte, 0x02 = Left Shift
- *          keycode  - HID usage code, 0x28 = Enter
- *
- * @return  none
+ * @brief   PA0~PA3 pull-up input for KEY1~KEY4; TIM2 time base 10 ms.
  */
-void USBD_KB_SendKey( uint8_t modifier, uint8_t keycode )
+void KM_App_Init( void )
 {
-    uint8_t  report[ 8 ] = { 0x00 };
-    uint16_t guard;
+    GPIO_InitTypeDef GPIO_InitStructure = { 0 };
+    TIM_TimeBaseInitTypeDef  TIM_InitStructure = { 0 };
 
-    report[ 0 ] = modifier;
-    report[ 2 ] = keycode;
+    RCC_APB2PeriphClockCmd( RCC_APB2Periph_GPIOA, ENABLE );
+    RCC_APB1PeriphClockCmd( RCC_APB1Periph_TIM2, ENABLE );
 
-    for( guard = 0; guard < 200; guard++ )
-    {
-        if( USBFS_Endp_DataUp( DEF_UEP1, report, sizeof( report ), DEF_UEP_CPY_LOAD ) == READY )
-        {
-            break;
-        }
-        Delay_Ms( 1 );
-    }
-    Delay_Ms( 15 );
+    GPIO_InitStructure.GPIO_Pin   = GPIO_Pin_0 | GPIO_Pin_1 | GPIO_Pin_2 | GPIO_Pin_3;
+    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPU;          /* internal pull-up */
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init( GPIOA, &GPIO_InitStructure );
 
-    memset( report, 0x00, sizeof( report ) );
-    for( guard = 0; guard < 200; guard++ )
-    {
-        if( USBFS_Endp_DataUp( DEF_UEP1, report, sizeof( report ), DEF_UEP_CPY_LOAD ) == READY )
-        {
-            break;
-        }
-        Delay_Ms( 1 );
-    }
-    Delay_Ms( 12 );
+    /* TIM2 clock = 96 MHz: 96 MHz / 9600 = 10 kHz, / 100 = 100 Hz = 10 ms */
+    TIM_InitStructure.TIM_Period        = 100 - 1;
+    TIM_InitStructure.TIM_Prescaler     = 9600 - 1;
+    TIM_InitStructure.TIM_ClockDivision = TIM_CKD_DIV1;
+    TIM_InitStructure.TIM_CounterMode   = TIM_CounterMode_Up;
+    TIM_TimeBaseInit( TIM2, &TIM_InitStructure );
+
+    TIM_ClearITPendingBit( TIM2, TIM_IT_Update );
+    TIM_ITConfig( TIM2, TIM_IT_Update, ENABLE );
+    NVIC_EnableIRQ( TIM2_IRQn );
+    TIM_Cmd( TIM2, ENABLE );
 }
 
 /*********************************************************************
- * @fn      USBD_KB_SendString
+ * @fn      KM_App_Reset
  *
- * @brief   Type a string as a USB keyboard. '\n' or '\r' sends Enter.
- *
- * @param   str - null terminated string
- *
- * @return  number of characters sent
+ * @brief   Abort both state machines and clear pending events (called when
+ *          the USB bus is not enumerated).
  */
-uint8_t USBD_KB_SendString( const char *str )
+void KM_App_Reset( void )
 {
-    uint8_t modifier, keycode;
-    uint8_t sent = 0;
-
-    if( str == NULL )
-    {
-        return 0;
-    }
-
-    while( *str != '\0' )
-    {
-        if( *str == '\r' )
-        {
-            str++;
-            if( *str == '\n' )
-            {
-                str++;
-            }
-            USBD_KB_SendKey( 0x00, 0x28 );
-            sent++;
-            continue;
-        }
-
-        if( AsciiToHid( *str, &modifier, &keycode ) )
-        {
-            USBD_KB_SendKey( modifier, keycode );
-            sent++;
-        }
-        str++;
-    }
-
-    return sent;
+    kb_state = KB_IDLE;
+    kb_index = 0;
+    kb_timer = 0;
+    ms_state = MS_IDLE;
+    ms_timer = 0;
+    KM_KeyEvents = 0x00;
 }
 
 /*********************************************************************
- * @fn      USBD_MS_Send
+ * @fn      KM_App_Task
  *
- * @brief   Send one 4-byte mouse report on EP2.
- *
- * @param   buttons - bit0 left button, bit1 right button
- *          x, y    - relative movement, -127 ~ 127
- *          wheel   - wheel delta
- *
- * @return  1 on success, 0 on timeout
+ * @brief   Main loop task, call every 1 ms. Consumes key events and runs
+ *          the keyboard / mouse state machines.
  */
-uint8_t USBD_MS_Send( uint8_t buttons, int8_t x, int8_t y, int8_t wheel )
+void KM_App_Task( void )
 {
-    uint8_t  report[ 4 ];
-    uint16_t guard;
+    uint8_t events;
 
-    report[ 0 ] = buttons;
-    report[ 1 ] = (uint8_t)x;
-    report[ 2 ] = (uint8_t)y;
-    report[ 3 ] = (uint8_t)wheel;
-
-    for( guard = 0; guard < 200; guard++ )
+    if( USBFS_DevEnumStatus == 0 )
     {
-        if( USBFS_Endp_DataUp( DEF_UEP2, report, sizeof( report ), DEF_UEP_CPY_LOAD ) == READY )
+        KM_App_Reset( );
+        return;
+    }
+
+    /* Take and clear the event bits: an event arriving while the same
+     * direction is busy is dropped, which is acceptable for this demo. */
+    events = KM_KeyEvents;
+    KM_KeyEvents = 0x00;
+
+    if( ( events & KEY1_EVENT ) && ( kb_state == KB_IDLE ) )
+    {
+        kb_index = 0;
+        kb_timer = 0;
+        kb_state = KB_SEND_PRESS;
+    }
+
+    if( ms_state == MS_IDLE )
+    {
+        if( events & KEY2_EVENT )
         {
-            return 1;
+            ms_timer = 0;
+            ms_state = MS_MOVE_RIGHT;
         }
-        Delay_Ms( 1 );
-    }
-    return 0;
-}
-
-/*********************************************************************
- * @fn      USBD_MS_DemoMove
- *
- * @brief   Move the mouse in a 100 px square (40 reports x 10 px) and
- *          return to the starting point. Total time about 0.8 s.
- *
- * @return  none
- */
-void USBD_MS_DemoMove( void )
-{
-    uint8_t i;
-
-    for( i = 0; i < 10; i++ )                       /* right 100 px */
-    {
-        USBD_MS_Send( 0x00, 10, 0, 0 );
-        Delay_Ms( 15 );
-    }
-    for( i = 0; i < 10; i++ )                       /* down 100 px */
-    {
-        USBD_MS_Send( 0x00, 0, 10, 0 );
-        Delay_Ms( 15 );
-    }
-    for( i = 0; i < 10; i++ )                       /* left 100 px */
-    {
-        USBD_MS_Send( 0x00, -10, 0, 0 );
-        Delay_Ms( 15 );
-    }
-    for( i = 0; i < 10; i++ )                       /* up 100 px */
-    {
-        USBD_MS_Send( 0x00, 0, -10, 0 );
-        Delay_Ms( 15 );
+        else if( events & KEY3_EVENT )
+        {
+            ms_button = MOUSE_BTN_LEFT;
+            ms_timer = 0;
+            ms_state = MS_CLICK_PRESS;
+        }
+        else if( events & KEY4_EVENT )
+        {
+            ms_button = MOUSE_BTN_RIGHT;
+            ms_timer = 0;
+            ms_state = MS_CLICK_PRESS;
+        }
     }
 
-    USBD_MS_Send( 0x00, 0, 0, 0 );                  /* zero report to stop */
-    Delay_Ms( 20 );
-}
-
-/*********************************************************************
- * @fn      USBD_MS_Click
- *
- * @brief   Press a mouse button, hold about 80 ms, then release.
- *
- * @param   button - MOUSE_BTN_LEFT or MOUSE_BTN_RIGHT
- *
- * @return  none
- */
-void USBD_MS_Click( uint8_t button )
-{
-    USBD_MS_Send( button, 0, 0, 0 );
-    Delay_Ms( 80 );
-    USBD_MS_Send( 0x00, 0, 0, 0 );
-    Delay_Ms( 30 );
+    KB_Task( );
+    MS_Task( );
 }
 
 /*********************************************************************
