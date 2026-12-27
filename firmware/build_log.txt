@@ -1,0 +1,33 @@
+CH32V307_USB_HID build log
+Build time : 2026-12-27 15:17:45 +08:00
+Toolchain  : riscv-none-embed-gcc.exe (xPack GNU RISC-V Embedded GCC, 32-bit) 8.2.0
+Make       : GNU Make 4.2.1
+Project    : C:\Users\byw2011\mounriver-studio-projects\CH32V307_USB_HID
+Command    : make clean && make -j4 all
+
+rm -rf  ./User/*.o  ./Startup/*.o  ./Peripheral/src/*.o  ./Debug/*.o  ./Core/*.o   CH32V307_USB_HID.hex  CH32V307_USB_HID.lst  CH32V307_USB_HID.siz  CH32V307_USB_HID.elf
+rm -rf  ./User/*.234r.expand  ./Startup/*.234r.expand  ./Peripheral/src/*.234r.expand  ./Debug/*.234r.expand  ./Core/*.234r.expand  callgraph.dot 
+rm -rf  ./User/*.d  ./Startup/*.d  ./Peripheral/src/*.d  ./Debug/*.d  ./Core/*.d 
+rm -rf .compile_c_flags .compile_cpp_flags .compile_asm_flags .ld_flags .sources_list
+C:/MounRiver/MounRiver_Studio3/resources/app/resources/win32/others/Build_Tools/Make/bin/make --no-print-directory main-build 
+riscv-none-embed-size --format=berkeley "CH32V307_USB_HID.elf"
+   text	   data	    bss	    dec	    hex	filename
+   5736	     24	   2292	   8052	   1f74	CH32V307_USB_HID.elf
+
+--- size ---
+   text	   data	    bss	    dec	    hex	filename
+   5736	     24	   2292	   8052	   1f74	CH32V307_USB_HID.elf
+
+--- key symbols (nm) ---
+0000155c T KeyRepDesc
+00000d26 T KM_App_Init
+00000d58 T KM_KeyScan
+0000159c T MouseRepDesc
+00001630 T MyProdInfo
+00000dda T USBD_KB_SendKey
+00000e3e T USBD_KB_SendString
+0000115e T USBD_MS_Click
+000010e8 T USBD_MS_DemoMove
+000010b0 T USBD_MS_Send
+000002c2 T USBFS_Device_Init
+00000442 T USBFS_IRQHandler

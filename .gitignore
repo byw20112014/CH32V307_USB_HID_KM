@@ -1,0 +1,10 @@
+*.o
+*.d
+*.ci
+*.iex
+*.expand
+obj/
+_DocBuild/
+__pycache__/
+*.bak
+*.234r.expand
